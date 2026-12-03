@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-#
-# sff - file browser for servers, read-only unless started with -w.
-# simple fast file browser
+# sff - simple fast file browser for servers. Read-only unless started with -w.
 
 # Needs bash 4+ (associative arrays, '${var,,}').
 ((BASH_VERSINFO[0] >= 4)) || {
@@ -9,33 +7,30 @@
   exit 1
 }
 
-# Drop inherited (exported) functions: they would run instead of the
-# real 'rm', 'cp', 'ls'...
+# Drop exported functions: they would run instead of the real rm, cp, ls.
 while read -r _ _ f; do
   unset -f "${f}"
 done < <(declare -F)
 
-# System dirs only: no fake 'ls'/'rm' from a writable dir or '.' in
-# $PATH (least of all as root). '!' gets the user's $PATH back.
+# System dirs only, so a fake ls or rm earlier in $PATH never runs.
+# The shell (!) gets the user's $PATH back.
 user_path=${PATH}
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# CDPATH could send 'cd sub' elsewhere; GREP_OPTIONS (older grep) could
-# change every 'grep'.
+# CDPATH could send cd elsewhere; GREP_OPTIONS (old grep) changes every grep.
 unset CDPATH GREP_OPTIONS
 
-# sha256 per full path ('#'). Declared here, as an associative array: as a
-# plain array a path used as index would be evaluated as arithmetic.
+# sha256 per full path (#). Associative: in a plain array a path used as
+# an index would be evaluated as arithmetic.
 declare -A hashes=()
 
-# Marks: 'marked_files' holds full paths in order (gap-free), 'marked' the
-# same paths as keys, to look one up. Rows don't matter: a search shows
-# the same files at other rows. Always change both ('set_marks').
+# Marks, by full path (a search shows files at other rows): marked_files
+# keeps the order, marked is for lookups. Change both with set_marks.
 marked_files=()
 declare -A marked=()
 
 set_marks() {
-  # Set the marks to paths '$@', in that order (none: clear them).
+  # Set the marks to $@, in order (no arguments: clear them).
   local p
   marked_files=("$@")
   marked=()
@@ -50,7 +45,7 @@ setup_terminal() {
 }
 
 reset_terminal() {
-  # Undo setup_terminal and go back to the main screen.
+  # Undo setup_terminal.
   printf '\e[?7h\e[?25h\e[2J\e[;r\e[?1049l'
 
   stty echo
@@ -63,22 +58,21 @@ clear_screen() {
 }
 
 get_term_size() {
-  # Terminal size. No 'read': this also runs from the resize trap inside
-  # a prompt's 'read -t', whose timeout a nested 'read' would cancel.
+  # No read here: this also runs from the resize trap inside a prompt's
+  # read -t, whose timeout a nested read would cancel.
   local size
   size=$(stty size)
   LINES=${size% *}
   COLUMNS=${size#* }
 
-  # Rows for the list.
+  # List rows: all but the tab bar, status bar and prompt.
   ((max_items=LINES-3))
 }
 
 get_mime_type() {
-  # Text or binary ('grep -I': a NUL byte means binary). First 64 KB only:
-  # a huge first line would make 'grep' read the whole file. If 'head'
-  # fails (unreadable), 'grep' sees no text: binary, the safe side.
-  # shellcheck disable=SC2312
+  # Text or binary: grep -I treats a NUL byte as binary. First 64 KB only,
+  # so a huge first line can't make grep read the whole file.
+  # shellcheck disable=SC2312 # unreadable counts as binary, the safe side
   if [[ ! -s $1 ]]; then
     mime_type=inode/x-empty
   elif head -c 65536 -- "$1" 2>/dev/null | LC_ALL=C grep -qI ''; then
@@ -89,14 +83,13 @@ get_mime_type() {
 }
 
 status_line() {
-  # Bottom bar: position, mode, sort, marks, then '$1' or the dir.
+  # Bottom bar: position, mode, sort, marks, then $1 or the dir.
   local mark_ui="[${#marked_files[@]}] selected (${file_program[*]}) [p] ->"
 
   # Non-printable chars replaced: names could hold terminal escape codes.
   PWD_escaped=${PWD//[^[:print:]]/^[}
   local msg=${1//[^[:print:]]/^[}
 
-  # '[WRITE]' always in -w mode; the sort only when it isn't by name.
   local mode_ui
   ((writable)) && mode_ui=" [WRITE]"
 
@@ -104,12 +97,12 @@ status_line() {
   ((sort_reverse)) && sort_ui+=" reversed"
   [[ ${sort_ui} == name ]] && sort_ui= || sort_ui=" [${sort_ui}]"
 
-  # The file chosen as A for '=' (its name, cut short).
+  # File A of a compare (=), its name cut short.
   local compare_ui=${compare_a##*/}
   compare_ui=${compare_ui//[^[:print:]]/^[}
   [[ -n ${compare_a} ]] && compare_ui=" [A=${compare_ui:0:20}]"
 
-  # Tab bar on the empty line above the status_line (2+ tabs only).
+  # Tab bar on the line above the status bar (2+ tabs only).
   local tab_bar
   local tab_name
   local t
@@ -123,7 +116,6 @@ status_line() {
         tab_name=${tab_dirs[t]}
       fi
 
-      # Show the dir's basename ('/' for the root dir).
       tab_name=${tab_name##*/}
       tab_name=${tab_name:-/}
       tab_name=${tab_name//[^[:print:]]/^[}
@@ -145,32 +137,31 @@ status_line() {
 }
 
 read_dir() {
-  # List the dir with 'ls' (dirs first, '$sort_by' order) via '$(...)':
-  # read in big chunks, nothing written to disk. '-q': control chars in
-  # names (newlines) become '?', so it's one file per line.
+  # List with ls (dirs first, $sort_by order) via $(...): big reads, no temp
+  # files. -q prints control chars (newlines) as '?': one name per line.
   local flags=(-qN --group-directories-first)
   local names
   local i
 
-  # If '$PWD' is '/', unset it to avoid '//'.
+  # PWD is emptied at / so paths don't start with '//'.
   [[ ${PWD} == / ]] && PWD=
 
   case ${sort_by} in
     time) flags+=(-t) ;;
     size) flags+=(-S) ;;
-    # 'name': ls's own order, no flag needed.
+    # name: ls's default order.
     *) ;;
   esac
   ((sort_reverse)) && flags+=(-r)
   shopt -q dotglob && flags+=(-A)
 
-  # The raw text is kept for 'grep' (search, find_name).
+  # Raw text kept for grep (search, find_name).
   local ls_status
   names_raw=$(ls -1 "${flags[@]}" 2>/dev/null)
   ls_status=$?
   split_lines names "${names_raw}"
 
-  # A '?' from '-q' is also a glob wildcard: use it to find the real name.
+  # A '?' from -q is also a glob wildcard: use it to find the real name.
   [[ ${names[*]} == *\?* ]] &&
     for i in "${!names[@]}"; do
       [[ ${names[i]} == *\?* && ! -e ${names[i]} ]] || continue
@@ -180,8 +171,7 @@ read_dir() {
       pat=${pat//\\\?/\?}
 
       for f in "${PWD}"/*; do
-        # '$pat' is a glob on purpose: each '?' must match any one char.
-        # shellcheck disable=SC2053
+        # shellcheck disable=SC2053 # $pat is a glob on purpose
         [[ ${f##*/} == ${pat} ]] && names[i]=${f##*/} && break
       done
     done
@@ -190,11 +180,10 @@ read_dir() {
   list=("${names[@]}")
   search=
 
-  # File details: the 'ls -lsh' line for each file (minus 'total').
+  # Details: one ls -lsh line per file (the 'total' line dropped).
   details=()
   ((show_details)) && {
-    # A failed 'ls' gives fewer lines: the count check below drops them.
-    # shellcheck disable=SC2312
+    # shellcheck disable=SC2312 # a failed ls is caught by the count check below
     split_lines details "$(ls -lsh --time-style=long-iso "${flags[@]}" \
       2>/dev/null)"
     details=("${details[@]:1}")
@@ -203,8 +192,7 @@ read_dir() {
     ((${#details[@]} == ${#names[@]})) || details=()
   }
 
-  # Placeholder for an empty dir ('unreadable': 'ls' failed, so it may
-  # not be empty).
+  # Placeholder for an empty dir; unreadable: ls failed (may not be empty).
   unreadable=
   [[ -z ${list[0]} ]] && {
     list[0]=empty
@@ -213,13 +201,13 @@ read_dir() {
 
   ((list_total=${#list[@]}-1))
 
-  # Going up: find the dir we came from (for the cursor).
+  # Going up: find the dir we came from, for the cursor.
   previous_index=0
   ((find_previous == 1)) &&
     find_name "${OLDPWD##*/}" previous_index
 
-  # Back in the dir of the marks: put them in list order (e.g. after
-  # sorting) and drop files that are gone.
+  # Back in the marks' dir: list order again (e.g. after sorting), and
+  # files that are gone dropped.
   [[ -n ${marked_files[*]} && ${PWD:-/} == "${mark_dir:-/}" ]] && {
     local kept=()
     for i in "${list[@]}"; do
@@ -230,15 +218,15 @@ read_dir() {
 }
 
 find_name() {
-  # Set var '$2' to the index of name '$1' (0 if missing). 'grep' is fast;
-  # control chars are '?' as in 'ls -q'.
+  # Set var $2 to the row of name $1 (0 if missing); control chars are '?'
+  # as in ls -q.
   local hit
   hit=$(printf '%s\n' "${names_raw}" | grep -nxFm1 -- "${1//[[:cntrl:]]/?}")
   printf -v "$2" '%d' "$((${hit%%:*}-1 < 0 ? 0 : ${hit%%:*}-1))"
 }
 
 split_lines() {
-  # Split '$2' into array '$1' by lines only (spaces kept, no globbing).
+  # Split $2 into array $1 by lines only (spaces kept, no globbing).
   local IFS=$'\n'
   set -f
   eval "$1=(\$2)"
@@ -255,12 +243,11 @@ reload() {
 }
 
 print_line() {
-  # Print list item '$1': color by type, cursor, mark.
+  # Print list row $1: color by type, cursor, mark.
   local file_name=${list[$1]##*/}
   local format
   local suffix
 
-  # Past the end: nothing.
   if [[ -z ${list[$1]} ]]; then
     return
 
@@ -268,11 +255,9 @@ print_line() {
     format+="\\e[1;32m"
     suffix+=/
 
-  # Block device.
   elif [[ -b ${list[$1]} ]]; then
     format+="\\e[40;33;01m"
 
-  # Character device.
   elif [[ -c ${list[$1]} ]]; then
     format+="\\e[40;33;01m"
 
@@ -286,11 +271,9 @@ print_line() {
   elif [[ -x ${list[$1]} ]]; then
     format+="\\e[01;32m"
 
-  # Named pipe.
   elif [[ -p ${list[$1]} ]]; then
     format+="\\e[40;33m"
 
-  # Socket.
   elif [[ -S ${list[$1]} ]]; then
     format+="\\e[01;35m"
 
@@ -298,31 +281,27 @@ print_line() {
     format+="\\e[37m"
   fi
 
-  # Cursor.
   (($1 == scroll)) &&
     format+="\\e[1;36;7m"
 
-  # Marked.
   [[ -n ${marked[${PWD}/${list[$1]}]} ]] && {
     format+="\\e[31m "
     suffix+='*'
   }
 
-  # Chosen as A for '=' (compare).
   [[ -n ${compare_a} && ${compare_a} == "${PWD}/${list[$1]}" ]] &&
     suffix+=' [A]'
 
-  # The 'ls -lsh' line with details on, else the name (non-printable
-  # chars replaced).
+  # The ls -lsh line with details on, else the name; non-printable chars
+  # replaced.
   file_name=${details[$1]:-${file_name}}
   [[ $1 == 0 && -n ${unreadable} ]] &&
     file_name="cannot read this directory (no permission)"
   file_name=${file_name//[^[:print:]]/^[}
 
-  # Its sha256 ('#'), only while the file is unchanged.
+  # Its sha256 (#), only while the file is unchanged.
   local hash_ui h=${hashes[${PWD}/${list[$1]}]}
-  # A failed 'stat' gives an empty stamp: no match, so no hash shown.
-  # shellcheck disable=SC2312
+  # shellcheck disable=SC2312 # a failed stat gives no match: no hash shown
   [[ -n ${h} && ${h#* } == "$(file_stamp "${PWD}/${list[$1]}")" ]] &&
     hash_ui="  sha256:${h:0:16}..."
 
@@ -343,19 +322,17 @@ draw_dir() {
     find_previous=
   }
 
-  # Near the top.
+  # Show the top, the end, or a window centered on the cursor.
   if ((list_total < max_items || scroll < max_items/2)); then
     ((scroll_start=0))
     ((scroll_end=max_items))
     ((scroll_new_pos=scroll+1))
 
-  # Near the end.
   elif ((list_total - scroll < max_items/2)); then
     ((scroll_start=list_total-max_items+1))
     ((scroll_new_pos=max_items-(list_total-scroll)))
     ((scroll_end=list_total+1))
 
-  # In the middle: cursor centered.
   else
     ((scroll_start=scroll-max_items/2))
     ((scroll_end=scroll_start+max_items))
@@ -371,13 +348,12 @@ draw_dir() {
     print_line "${i}"
   }
 
-  # Move the cursor to its new position.
   printf '\e[%sH' "${scroll_new_pos}"
   ((y=scroll_new_pos))
 }
 
 redraw() {
-  # Redraw the window ('full' also re-reads the dir).
+  # Redraw ('full' also re-reads the dir).
   [[ $1 == full ]] && {
     read_dir
     scroll=0
@@ -389,32 +365,29 @@ redraw() {
 }
 
 redraw_move() {
-  # Redraw after the cursor jumped in the same list (J K g G): the rows are
-  # painted over in place. No clear first, which would flicker; each row
-  # clears its own end, and rows past the end were blank already.
+  # After a jump in the same list (J K g G): paint over in place, no clear
+  # first (that flickers); each row clears its own end.
   draw_dir
   status_line
 }
 
 mark() {
-  # Mark item '$1' ('all': every item) for operation key '$2'. Another dir
-  # or another operation starts a new selection ('reset': redraw all).
+  # Mark row $1 (or all) for operation key $2. Another dir or another
+  # operation starts a new selection.
   local reset
   [[ ${PWD} != "${mark_dir}" && -n ${marked_files[*]} ]] && reset=1
   [[ ${PWD} != "${mark_dir}" ]] &&
     set_marks
 
-  # One operation per selection: files marked to copy can't end up
-  # deleted. '--one-file-system' is a last guard only (it doesn't stop at
-  # a bind mount of the same filesystem): a delete or move of a dir that
-  # is or holds a mount point is refused before it starts ('p').
+  # One operation per selection, so files marked to copy can't end up
+  # deleted. --one-file-system is only a last guard (it misses same-fs bind
+  # mounts): p refuses to delete or move a dir that is or holds a mount.
   local program=()
   case $2 in
     y|Y) program=(cp -iR --one-file-system) ;;
     m|M) program=(mv -i) ;;
     d|D) program=(rm -r --one-file-system) ;;
     s|S) program=(ln -s) ;;
-    # Not an operation key: mark nothing.
     *) return ;;
   esac
   [[ ${program[*]} != "${file_program[*]}" && -n ${marked_files[*]} ]] && {
@@ -422,8 +395,7 @@ mark() {
     reset=1
   }
 
-  # Don't allow the user to mark the empty directory list item, or a row
-  # past the end (a search with no results).
+  # Not the empty-dir placeholder, nor a row past the end (empty search).
   [[ ${list[0]} == empty && -z ${list[1]} && ! -e empty ]] &&
     return
   [[ $1 == all || -n ${list[$1]} ]] ||
@@ -461,7 +433,7 @@ mark() {
       mark_dir=${PWD}
     fi
 
-    # Redraw the line (all lines if old marks were dropped).
+    # Redraw the row, or every row if old marks were dropped.
     if [[ -n ${reset} ]]; then
       redraw
     else
@@ -476,18 +448,17 @@ mark() {
 }
 
 can_write() {
-  # Changes need '-w'. Returns 1 (and says so) when read-only.
+  # Changes need -w: says so and returns 1 when read-only.
   ((writable)) && return
   status_line "read-only: start sff with -w to change files."
   return 1
 }
 
 confirm() {
-  # Show what will happen ('TITLE', then one full path per line) and go
-  # ahead only on a typed 'yes'. Anything else, Escape, Ctrl+C or a resize
-  # cancels. Too long for the screen: shown in 'less' first.
-  # 'c_' locals: 'redraw' runs in here and must not see a local that
-  # shadows one of its globals ('details', 'list').
+  # Show what will happen (title, one path per line) and go on only after a
+  # typed 'yes'; anything else, Escape, Ctrl+C or a resize cancels. Lists too
+  # long for the screen are shown in less first. c_ locals: redraw runs in
+  # here and must not see its globals (list, details) shadowed.
   local c_title=${1//[^[:print:]]/^[}
   shift
   local c_lines=("${@//[^[:print:]]/^[}")
@@ -560,9 +531,8 @@ confirm() {
 }
 
 run_marked() {
-  # Run the operation on each mark (full paths) with a counter. Ctrl+C stops the current item
-  # and skips the rest. Failures and stops are listed until a key is
-  # pressed (nothing is logged to disk).
+  # Run the operation on each mark, with a counter. Ctrl+C stops the current
+  # item and skips the rest; failures are listed until a key is pressed.
   local paths=("${marked_files[@]}")
   local total=${#paths[@]}
   local from=${paths[0]%/*}
@@ -576,12 +546,10 @@ run_marked() {
     mv) verb=Moving ;;
     ln) verb=Linking ;;
     rm) verb=Deleting to='' ;;
-    # Not reached: 'mark' only sets the four above.
     *) verb=Running ;;
   esac
 
-  # Marks are in one dir: show it once, then names (commands get full
-  # paths).
+  # Marks share one dir: shown once, then names only (commands get full paths).
   printf '\e[1m%s %d from %s%s\e[m\n' "${verb}" "${total}" "${from:-/}" "${to}"
 
   trap : INT
@@ -596,7 +564,7 @@ run_marked() {
 
     printf '\e[1m[%d/%d]\e[m %s\n' "${n}" "${total}" "${f//[^[:print:]]/^[}"
 
-    # 'rm' has no target dir, the others go to the current dir ('.').
+    # rm has no target dir; the others go to the current dir (.).
     if [[ ${file_program[0]} == rm ]]; then
       "${file_program[@]}" -- "${path}"
     else
@@ -612,7 +580,6 @@ run_marked() {
   done
   trap - INT
 
-  # All done: straight back to the list.
   [[ -z ${stopped} && ${#failed[@]} == 0 ]] &&
     return
 
@@ -631,16 +598,12 @@ run_marked() {
 }
 
 pager() {
-  # View a file or dir listing in 'less': -R colors, -i smart case,
-  # -M prompt, -N line numbers, -c from top, -~ no tildes, -x4 tabs,
-  # -f binaries, -K ^C quits, -L no LESSOPEN helpers. LESSSECURE: no
-  # shell, editor or save inside; LESSHISTFILE=-: no history file.
+  # View a file or dir listing in less. -L: no LESSOPEN helpers; LESSSECURE:
+  # no shell, editor or save; LESSHISTFILE=-: no history; -K: Ctrl+C quits.
   local flags=(-R -i -M -N -c -~ -x4 -f -K -L)
 
   if [[ -d $1 ]]; then
-    # Shown to the user, never parsed ('-q' hides control chars); an 'ls'
-    # error shows in 'less' too.
-    # shellcheck disable=SC2012,SC2312
+    # shellcheck disable=SC2012,SC2312 # only shown, never parsed
     ls -laq --color=always -- "$1" |
       LESSSECURE=1 LESSHISTFILE=- less "${flags[@]}"
   else
@@ -649,7 +612,6 @@ pager() {
 }
 
 open() {
-  # Open directories and files.
   if [[ -d $1/ ]]; then
     cd -- "${1:-/}" 2>/dev/null || {
       find_previous=
@@ -661,8 +623,7 @@ open() {
     search_end_early=
     redraw full
 
-  # Files are only viewed ('e' edits); not pipes or devices (could hang
-  # or read a whole disk).
+  # Files are only viewed; never pipes or devices (could hang or read a disk).
   elif [[ -f $1 ]]; then
     clear_screen
     reset_terminal
@@ -673,13 +634,12 @@ open() {
 }
 
 tab_save() {
-  # Remember the current tab's directory and cursor position.
   tab_dirs[tab]=${PWD:-/}
   tab_scroll[tab]=${scroll}
 }
 
 tab_load() {
-  # Switch to tab '$1' and restore its directory and cursor position.
+  # Switch to tab $1: restore its dir and cursor.
   tab=$1
 
   cd "${tab_dirs[tab]}" &>/dev/null ||:
@@ -697,8 +657,7 @@ tab_load() {
 }
 
 tab_close() {
-  # Close this tab, go to the one before (or after). Numbers don't shift;
-  # the last tab stays (use 'q').
+  # Close this tab, go to the one before (or after); numbers don't shift.
   local tabs=("${!tab_dirs[@]}")
   local i
 
@@ -714,7 +673,7 @@ tab_close() {
 }
 
 tab_goto() {
-  # Go to tab '$1' (0-8 for keys 1-9). A new one opens here, same cursor.
+  # Go to tab $1 (0-8 for keys 1-9); a new one opens here, same cursor.
   (($1 == tab)) &&
     return
 
@@ -727,7 +686,7 @@ tab_goto() {
 }
 
 tab_cycle() {
-  # Go to the next ('1') or previous ('-1') open tab, wrapping around.
+  # Next (1) or previous (-1) open tab, wrapping around.
   local tabs=("${!tab_dirs[@]}")
   local i
 
@@ -739,15 +698,14 @@ tab_cycle() {
 }
 
 cmd_line() {
-  # Prompt on the last line. '$2': edit (keep cmd_reply), dirs or search;
-  # '$3': a 'no' key.
+  # Prompt on the last line. $2: edit (keep cmd_reply), dirs or search;
+  # $3: a 'no' key.
   [[ $2 != 'edit' ]] &&
     cmd_reply=
 
   printf '\e7\e[%sH\e[?25h' "${LINES}"
 
-  # Ctrl+C cancels (like Escape) instead of quitting: the trap sets
-  # 'ctrl_c'.
+  # Ctrl+C cancels (like Escape) instead of quitting.
   local ctrl_c=
   trap 'ctrl_c=1' INT
 
@@ -758,8 +716,8 @@ cmd_line() {
     printf '\e[%sH\e[?25h\r\e[K%s%s' "${LINES}" "${prompt}" \
       "${cmd_reply//[^[:print:]]/^[}"
 
-    # Wait in short steps: a trapped Ctrl+C doesn't end 'read', so check
-    # 'ctrl_c'. After a resize redraw the prompt at once.
+    # Wait in short steps: a trapped Ctrl+C doesn't end read, so check
+    # ctrl_c. After a resize, redraw the prompt at once.
     until IFS= read -rsn 1 -t 0.1 read_reply; do
       (($? > 128)) || break 2
       [[ -n ${ctrl_c} || -n ${resized} ]] && break 2
@@ -780,18 +738,15 @@ cmd_line() {
         unset comp c
       ;;
 
-      # Tab.
       $'\t')
-        # A leading '~' means home (also in ':' and 'a').
+        # A leading ~ means home (also in : and a).
         comp_glob="${cmd_reply/#\~/${HOME}}*"
 
-        # 'dirs': complete directories only.
         [[ $2 == dirs ]] &&
           comp_glob="${cmd_reply/#\~/${HOME}}*/"
 
-        # Completion list, made once. 'compgen' fails when nothing
-        # matches: 'comp' stays empty.
-        # shellcheck disable=SC2312
+        # Completion list, made once.
+        # shellcheck disable=SC2312 # no match: compgen fails, comp stays empty
         [[ -z ${comp[0]} ]] &&
           IFS=$'\n' read -d "" -ra comp < <(compgen -G "${comp_glob}")
 
@@ -827,7 +782,6 @@ cmd_line() {
         break
       ;;
 
-      # Anything else is typed.
       *)
         cmd_reply+=${read_reply}
 
@@ -841,12 +795,11 @@ cmd_line() {
       # Hide the cursor.
       printf '\e[?25l'
 
-      # 'grep' on the 'ls' text (plain, any case) gives the matching rows;
-      # it fails when nothing matches ('hits' stays empty).
+      # grep the ls text (fixed string, any case) for the matching rows.
       local hits i
       list=()
       details=()
-      # shellcheck disable=SC2312
+      # shellcheck disable=SC2312 # no match: grep fails, hits stays empty
       split_lines hits "$(printf '%s\n' "${names_raw}" |
         grep -inF -- "${cmd_reply}")"
 
@@ -875,7 +828,6 @@ cmd_line() {
 }
 
 scroll_down() {
-  # Move the cursor down one item.
   ((scroll++))
 
   ((y < max_items)) && ((y++))
@@ -886,7 +838,6 @@ scroll_down() {
 }
 
 scroll_up() {
-  # Move the cursor up one item.
   ((scroll--))
 
   print_line "$((scroll+1))"
@@ -933,9 +884,8 @@ what will happen and asks you to type yes.'
 }
 
 get_size() {
-  # 'size': human size of '$1' with everything inside ('du -sh'; -H
-  # follows a symlink you point at, -x stays on one filesystem). Ctrl+C
-  # stops 'du' only (INT trap).
+  # size: human size of $1 and everything inside (du -H: follow a symlink
+  # given, -x: one filesystem). Ctrl+C stops only du.
   local status
   trap : INT
   size=$(du -shHx -- "$1" 2>/dev/null)
@@ -953,27 +903,24 @@ get_size() {
   size=${size:-n/a}
 }
 
-# Identity of a file: device, inode, size, mtime, ctime (to the
-# nanosecond: an edit in the same second, same size, still shows).
+# A file's identity: device, inode, size, mtime, ctime, to the nanosecond
+# so a same-size edit in the same second still shows.
 stamp_format=%d:%i:%s:%.9Y:%.9Z
 
 file_stamp() {
-  # 'stamp_format' of '$1' itself (not what a symlink points to).
+  # stamp_format of $1 itself (not what a symlink points to).
   stat -c "${stamp_format}" -- "$1" 2>/dev/null
 }
 
 hash_file() {
-  # 'hash': sha256 of regular file '$1', 'hash_stamp': its 'file_stamp'.
-  # The file that gets opened must be a regular file and the very one
-  # '$1' is (not swapped for a symlink, pipe or device in between), and
-  # unchanged when done. It's read on stdin: no name reaches 'sha256sum'.
-  # Ctrl+C stops it (INT trap). Returns 1: can't read, 2: not a regular
-  # file or changed, over 128: stopped.
+  # hash: sha256 of regular file $1; hash_stamp: its file_stamp. The opened
+  # file must be that very regular file (not swapped for a link, pipe or
+  # device) and unchanged when done. Read on stdin, so no name reaches
+  # sha256sum. Returns 1: can't read, 2: not regular or changed, >128: stopped.
   local out status
   hash='' hash_stamp=''
   trap : INT
-  # A failed 'stat' below gives an empty stamp: no match, so exit 2.
-  # shellcheck disable=SC2312
+  # shellcheck disable=SC2312 # a failed stat gives no match: exit 2
   out=$(
     exec 2>/dev/null < "$1" || exit 1
     before=$(stat -L -c "${stamp_format}" /dev/stdin) || exit 1
@@ -992,12 +939,10 @@ hash_file() {
 }
 
 get_hash() {
-  # 'hash' of regular file '$1': the kept one if the file is unchanged,
-  # else hashed now and kept (so it shows in the list). Returns as
-  # 'hash_file'.
+  # hash of regular file $1: the kept one while unchanged, else hashed now
+  # and kept (shown in the list). Returns as hash_file.
   local h=${hashes[$1]}
-  # A failed 'stat' gives an empty stamp: no match, so hash it again.
-  # shellcheck disable=SC2312
+  # shellcheck disable=SC2312 # a failed stat gives no match: hash again
   [[ -n ${h} && ${h#* } == "$(file_stamp "$1")" ]] && {
     hash=${h%% *}
     return 0
@@ -1009,7 +954,7 @@ get_hash() {
 }
 
 hash_error() {
-  # Say why 'get_hash' (status '$2') failed for '$1'.
+  # Say why get_hash (status $2) failed for $1.
   local name=${1##*/}
   case $2 in
     1) status_line "error: can't read '${name}'." ;;
@@ -1020,9 +965,8 @@ hash_error() {
 }
 
 compare_files() {
-  # Compare regular files '$1' (A) and '$2' (B) by sha256: SAME or
-  # DIFFERENT, and for two text files the diff in 'less' ('d'). Any other
-  # key goes back. A stays chosen.
+  # Compare regular files $1 (A) and $2 (B) by sha256; for two text files, d
+  # shows the diff in less. A stays chosen.
   local a=$1 b=$2 ha hb key text=
   local a_ui=${1//[^[:print:]]/^[} b_ui=${2//[^[:print:]]/^[}
 
@@ -1040,7 +984,6 @@ compare_files() {
   hb=${hash}
 
   [[ ${ha} != "${hb}" ]] && {
-    # A text diff only between two text files.
     get_mime_type "${a}"
     [[ ${mime_type} != application/octet-stream ]] && {
       get_mime_type "${b}"
@@ -1077,11 +1020,10 @@ compare_files() {
     clear_screen
     reset_terminal
 
-    # '-u': '-' lines only in A, '+' only in B. Labels instead of names.
-    # Ctrl+C quits 'less' (-K), the INT trap keeps sff running. 'diff'
-    # exits 1 for files that differ: expected here.
+    # -u: '-' lines only in A, '+' only in B; labels instead of raw names.
+    # Ctrl+C quits less (-K); the INT trap keeps sff running.
     trap : INT
-    # shellcheck disable=SC2312
+    # shellcheck disable=SC2312 # diff exits 1 when the files differ
     diff -u --color=always --label "A: ${a_ui}" --label "B: ${b_ui}" \
       -- "${a}" "${b}" |
       LESSSECURE=1 LESSHISTFILE=- \
@@ -1096,10 +1038,9 @@ compare_files() {
 }
 
 read_mounts() {
-  # 'mount_list': every mount point (real paths). The kernel writes a
-  # space, tab, newline and backslash in one as '\040' '\011' '\012'
-  # '\134' ('\134' last: '\134040' is a backslash and '040').
-  # Returns 1 if the list can't be read.
+  # mount_list: every mount point (real paths). The kernel writes space, tab,
+  # newline and backslash as \040 \011 \012 \134; \134 is decoded last, or
+  # '\134040' would become a space. Returns 1 if the list can't be read.
   local line
   mount_list=()
   [[ -r /proc/self/mounts ]] || return 1
@@ -1114,15 +1055,14 @@ read_mounts() {
 }
 
 check_mounts() {
-  # For dir '$1' (not a symlink): 'mount_self' if it is a mount point,
-  # 'mount_inside' the mount points under it, 'mount_dev' its device.
-  # Real paths are compared: '$PWD' can go through symlinks ('/home' ->
-  # '/var/home'), 'mount_list' never does. Returns 1 if it can't tell.
+  # For dir $1 (not a symlink): mount_self if it's a mount point,
+  # mount_inside the mounts under it, mount_dev its device. Real paths are
+  # compared ($PWD may go through symlinks). Returns 1 if it can't tell.
   local real parent_dev mnt
   local -A seen
   mount_self='' mount_inside=() mount_dev=''
 
-  # The 'x' keeps a name's trailing newline ('$(...)' strips them).
+  # The x keeps a name's trailing newline ($(...) strips them).
   real=$(realpath -e -- "$1" && printf x) || return 1
   real=${real%$'\n'x}
   [[ ${real} == /?* ]] || return 1
@@ -1144,10 +1084,9 @@ check_mounts() {
 }
 
 cp_mounts_note() {
-  # 'note' for copying dir '$1' (after 'check_mounts'). 'cp
-  # --one-file-system' copies a mount on another device than '$1' as an
-  # empty dir and never reaches what's under it; a bind mount of the
-  # same device is copied in full.
+  # Add to note for copying dir $1 (after check_mounts): cp --one-file-system
+  # copies a mount on another device as an empty dir; a same-device bind
+  # mount is copied in full.
   local m m2 reached empty='' full=''
   local -A dev
 
@@ -1182,9 +1121,8 @@ cp_mounts_note() {
 }
 
 read_seq() {
-  # After Escape, read the rest of a key code into 'seq' (arrows, F-keys,
-  # PgDn '\e[6~', console F1 '\e[[A') so no leftover ('~', '5') acts
-  # as a key.
+  # After Escape, read the rest of a key code into seq (arrows, F-keys, PgDn
+  # \e[6~, console F1 \e[[A), so no leftover acts as a key.
   local c
   seq=$'\e'
 
@@ -1213,23 +1151,21 @@ read_seq() {
       read -rsn 1 -t 0.05 c && seq+=${c}
     ;;
 
-    # Anything else is Alt+key ('\e' then the key): nothing more to read.
+    # Alt+key: nothing more to read.
     *) ;;
   esac
 }
 
 key() {
-  # Handle a key (unknown key codes match nothing).
   [[ $1 == $'\e' ]] && {
     read_seq
     local special_key=${seq}
   }
 
-  # Full path of the item under the cursor.
   local item=${PWD}/${list[scroll]}
 
   case ${special_key:-$1} in
-    # Open item (l, Right, Enter).
+    # Open (l, Right, Enter).
     l|\
     $'\e[C'|\
     ""|\
@@ -1237,7 +1173,7 @@ key() {
       open "${item}"
     ;;
 
-    # Go to parent dir (h, Left, Backspace).
+    # Up to the parent dir (h, Left, Backspace).
     h|\
     $'\e[D'|\
     $'\177'|\
@@ -1247,14 +1183,13 @@ key() {
       if ((search == 1 && search_end_early != 1)); then
         open "${PWD}"
 
-      # Not above '/'.
       elif [[ -n ${PWD} && ${PWD} != / ]]; then
         find_previous=1
         open "${PWD%/*}"
       fi
     ;;
 
-    # Scroll down (j, Down).
+    # Down (j, Down).
     j|\
     $'\e[B'|\
     $'\eOB')
@@ -1263,7 +1198,7 @@ key() {
       status_line
     ;;
 
-    # Scroll up (k, Up).
+    # Up (k, Up).
     k|\
     $'\e[A'|\
     $'\eOA')
@@ -1272,7 +1207,6 @@ key() {
       status_line
     ;;
 
-    # Move down 10 items, stopping at the last (J).
     J)
       ((scroll < list_total)) && {
         ((scroll = scroll + 10 > list_total ? list_total : scroll + 10))
@@ -1280,7 +1214,6 @@ key() {
       }
     ;;
 
-    # Move up 10 items, stopping at the first (K).
     K)
       ((scroll > 0)) && {
         ((scroll = scroll > 10 ? scroll - 10 : 0))
@@ -1288,7 +1221,6 @@ key() {
       }
     ;;
 
-    # Go to top.
     g)
       ((scroll != 0)) && {
         scroll=0
@@ -1296,7 +1228,6 @@ key() {
       }
     ;;
 
-    # Go to bottom.
     G)
       ((scroll != list_total)) && {
         ((scroll=list_total))
@@ -1304,7 +1235,7 @@ key() {
       }
     ;;
 
-    # Show / hide hidden files.
+    # Hidden files on or off.
     .)
       if shopt -q dotglob; then
         shopt -u dotglob
@@ -1314,7 +1245,6 @@ key() {
       redraw full
     ;;
 
-    # Search.
     /)
       # Keep the whole list: the search filters it.
       search_end_early=
@@ -1341,7 +1271,6 @@ key() {
       fi
     ;;
 
-    # Spawn a shell.
     !)
       reset_terminal
       cd "${PWD}" && PATH=${user_path} "${SHELL:-/bin/sh}"
@@ -1349,12 +1278,10 @@ key() {
       redraw full
     ;;
 
-    # Mark one item.
     y|\
     m|\
     d|\
     s)
-      # Mark (or unmark), then move to the next item.
       can_write && {
         mark "${scroll}" "$1"
         ((scroll < list_total)) &&
@@ -1363,7 +1290,6 @@ key() {
       }
     ;;
 
-    # Mark all items.
     Y|\
     M|\
     D|\
@@ -1387,8 +1313,7 @@ key() {
         return
       }
 
-      # Show exactly what will happen and ask for 'yes' (cancel keeps the
-      # marks).
+      # Show exactly what will happen, ask for 'yes'; cancel keeps the marks.
       local paths=("${marked_files[@]}")
       local op=${file_program[0]}
       local path name dest note title lines=() s_kind d_kind have_mounts=1
@@ -1399,7 +1324,6 @@ key() {
         mv) title="MOVE ${#paths[@]} item(s) (from -> to):" ;;
         ln) title="CREATE ${#paths[@]} SYMLINK(S) (new link -> target):" ;;
         rm) title="DELETE FOR GOOD ${#paths[@]} item(s):" ;;
-        # Not reached ('mark' only sets the four above): do nothing.
         *) return ;;
       esac
 
@@ -1408,8 +1332,8 @@ key() {
         dest=${PWD}/${name}
         note=
 
-        # A symlink is a link whatever it points to: 'rm', 'cp -R' and
-        # 'mv' work on the link itself.
+        # A symlink counts as a link whatever it points to: rm, cp -R and mv act
+        # on the link itself.
         if [[ -L ${path} ]]; then
           s_kind='link'
         elif [[ -d ${path} ]]; then
@@ -1418,10 +1342,9 @@ key() {
           s_kind='file'
         fi
 
-        # A dir that is, or holds, a mount point is never deleted or
-        # moved: 'rm' would empty the mounted filesystem (or a bind
-        # mount's source), 'mv' to another filesystem copies, then
-        # deletes, what's on it. Unmount first.
+        # Never delete or move a dir that is or holds a mount point: rm would
+        # empty the mounted filesystem (or a bind mount's source), and mv to
+        # another filesystem copies, then deletes, what's on it.
         if [[ ${s_kind} == dir && (${op} == rm || ${op} == mv) ]]; then
           if [[ -z ${have_mounts} ]] || ! check_mounts "${path}"; then
             status_line "error: can't check '${name}' for mount points.\
@@ -1465,8 +1388,8 @@ key() {
             d_kind=''
           fi
 
-          # What 'cp -iR' / 'mv -i' do when the name is taken (tested
-          # with GNU coreutils for each kind of source and target).
+          # What cp -iR and mv -i do when the name is taken (tested with GNU
+          # coreutils for each kind of source and target).
           if [[ ${dest} == "${path}" ]]; then
             note+="  (SAME PLACE: this one will fail)"
           elif [[ -z ${d_kind} ]]; then
@@ -1502,7 +1425,6 @@ key() {
                 fi
               ;;
 
-              # Every other pair of kinds is covered above.
               *) ;;
             esac
           else
@@ -1527,7 +1449,7 @@ key() {
             esac
           fi
 
-          # Mounts (moves of mounts were refused above).
+          # Mounts inside a copied dir (moves of mounts were refused above).
           if [[ ${s_kind} == dir && ${op} == cp ]]; then
             if [[ -n ${have_mounts} ]] && check_mounts "${path}"; then
               cp_mounts_note
@@ -1556,10 +1478,8 @@ key() {
       redraw full
     ;;
 
-    # Copy the full path under the cursor to the clipboard of the computer
-    # you're on, with OSC 52: the terminal there sets its clipboard, so it
-    # works over SSH. Exact bytes (base64). The terminal never answers, so
-    # this can only say it was sent. In tmux: 'set -g set-clipboard on'.
+    # Copy the full path to the local clipboard (OSC 52; works over SSH, tmux
+    # needs set-clipboard on). The terminal never replies, so only 'sent'.
     C)
       [[ -e ${item} || -L ${item} ]] || {
         status_line "copy path: nothing here to copy."
@@ -1576,7 +1496,6 @@ key() {
       status_line "path sent to your clipboard: ${item}"
     ;;
 
-    # Clear the marks.
     c)
       [[ -n ${marked_files[*]} || -n ${compare_a} ]] && {
         set_marks
@@ -1585,18 +1504,16 @@ key() {
       }
     ;;
 
-    # Rename, starting from the current name.
     r)
       can_write ||
         return
 
-      # '-L' too: a broken symlink can be renamed.
+      # -L too: a broken symlink can be renamed.
       [[ -e ${list[scroll]} || -L ${list[scroll]} ]] ||
         return
 
-      # A dir that is, or holds, a mount point isn't renamed: to another
-      # filesystem (an absolute path, '../..') 'mv' copies, then deletes,
-      # what's on it. Same rule as a move with 'p'.
+      # Same rule as p: no renaming a dir that is or holds a mount point (to
+      # another filesystem, mv copies, then deletes).
       [[ -d ${item} && ! -L ${item} ]] && {
         if ! read_mounts || ! check_mounts "${item}"; then
           status_line "error: can't check '${list[scroll]}' for mount\
@@ -1616,19 +1533,18 @@ key() {
       cmd_reply=${list[scroll]##*/}
       cmd_line "rename ${list[scroll]##*/}: " edit
 
-      # Name unchanged: nothing to do.
       [[ ${cmd_reply} == "${list[scroll]##*/}" ]] &&
         return
 
       [[ -n ${cmd_reply} ]] ||
         return
 
-      # 'mv' gets exactly the 'target' shown in the confirmation.
+      # mv gets exactly the target shown in the confirmation.
       local new=${cmd_reply}
       local target=${PWD}/${new}
       [[ ${new} == /* ]] && target=${new}
 
-      # Never overwrite ('mv -n' also guards against races).
+      # Never overwrite (mv -n also guards against races).
       [[ -e ${target} || -L ${target} ]] && {
         status_line "error: already exists: ${target}"
         return
@@ -1644,7 +1560,7 @@ key() {
       fi
     ;;
 
-    # Create a file, or a dir if the name ends in '/'.
+    # Create a file, or a dir if the name ends in /.
     a)
       can_write ||
         return
@@ -1654,7 +1570,6 @@ key() {
       [[ -n ${cmd_reply} ]] ||
         return
 
-      # A leading '~/' means home ('a ~/notes.txt').
       [[ ${cmd_reply} == \~/* ]] &&
         cmd_reply=${HOME}/${cmd_reply#"~/"}
 
@@ -1675,8 +1590,8 @@ key() {
       confirm "CREATE ${kind}:" "${full}${note}" ||
         return
 
-      # Missing parent dirs are created too ('a/b/c.txt'); 'set -C' never
-      # empties an existing file.
+      # Missing parent dirs are created too; set -C never empties an existing
+      # file.
       if [[ ${new} == */ ]]; then
         mkdir -p -- "${new}"
       else
@@ -1692,8 +1607,8 @@ key() {
       fi
     ;;
 
-    # sha256 of a regular file, next to its name (again: hide it). The
-    # full hash goes on the bottom line (the list cuts long lines).
+    # sha256 of a regular file, shown next to its name (# again hides it); the
+    # full hash goes on the bottom line.
     '#')
       [[ -f ${item} && ! -L ${item} ]] || {
         status_line "sha256: only for regular files (not dirs, symlinks,\
@@ -1702,8 +1617,7 @@ key() {
       }
 
       local h=${hashes[${item}]}
-      # A failed 'stat' gives an empty stamp: no match, so hash it again.
-      # shellcheck disable=SC2312
+      # shellcheck disable=SC2312 # a failed stat gives no match: hash again
       [[ -n ${h} && ${h#* } == "$(file_stamp "${item}")" ]] && {
         hashes[${item}]=
         print_line "${scroll}"
@@ -1721,9 +1635,8 @@ key() {
       printf '\e7\e[%sH\e[K%s\e8' "${LINES}" "${hash}"
     ;;
 
-    # Compare two regular files: '=' on A (kept across tabs and dirs),
-    # then '=' on B, and again on other files to check each against A.
-    # '=' on A again, or 'c', forgets A.
+    # Compare: = on A (kept across tabs and dirs), then = on B; = on more files
+    # checks each against A. = on A again, or c, forgets A.
     =)
       [[ -f ${item} && ! -L ${item} ]] || {
         status_line "compare: only regular files (not dirs, symlinks,\
@@ -1745,7 +1658,6 @@ key() {
       fi
     ;;
 
-    # Toggle file details (the 'ls -lsh' columns).
     i)
       ((show_details = !show_details))
       reload
@@ -1761,13 +1673,12 @@ key() {
       reload
     ;;
 
-    # Reverse the sort.
     O)
       ((sort_reverse = !sort_reverse))
       reload
     ;;
 
-    # Show all keybindings ('?' quoted so it isn't a glob).
+    # '?' is quoted, or it would be a glob.
     '?')
       clear_screen
       reset_terminal
@@ -1776,7 +1687,6 @@ key() {
       redraw
     ;;
 
-    # Edit a text file in '$EDITOR' (needs -w).
     e)
       can_write ||
         return
@@ -1796,7 +1706,7 @@ key() {
       redraw
     ;;
 
-    # View in 'less' (not pipes or devices: could hang or read a disk).
+    # View files and dirs only: a pipe or device could hang or read a disk.
     v)
       [[ -f ${item} || -d ${item} ]] && {
         clear_screen
@@ -1807,24 +1717,20 @@ key() {
       }
     ;;
 
-    # Show file attributes ('stat') and the size.
     x)
       [[ -e ${item} || -L ${item} ]] && {
         busy=1
         clear_screen
         status_line "size: counting... (Ctrl+C stops)  ${list[scroll]}"
-        # 'cat -v' shows control chars in names as '^X' (screen only); a
-        # 'stat' error shows on screen too.
-        # shellcheck disable=SC2312
+        # cat -v shows control chars in names as ^X.
+        # shellcheck disable=SC2312 # only shown; a stat error shows too
         stat -- "${item}" | cat -v
 
-        # 'stat' shows bytes (for a dir, not its contents): the full human size
-        # goes on the bottom line.
+        # stat's size skips a dir's contents; du's total is on the bottom line.
         get_size "${item}"
         status_line "size: ${size}  ${list[scroll]}"
 
-        # Any key closes ('read -e' would wait after Escape); drop the rest of
-        # arrow codes.
+        # Any key closes; the rest of an arrow key's code is dropped.
         read -rsn 1
         while read -rsn 1 -t 0.01; do :; done
         busy='' resized=''
@@ -1832,7 +1738,6 @@ key() {
       }
     ;;
 
-    # Toggle executable flag.
     X)
       can_write ||
         return
@@ -1866,7 +1771,6 @@ key() {
       fi
     ;;
 
-    # Go to dir.
     :)
       cmd_line "go to dir: " "dirs"
 
@@ -1877,27 +1781,23 @@ key() {
           open "${PWD}"
     ;;
 
-    # Go to '$HOME'.
     '~')
       open ~
     ;;
 
-    # Go to previous dir.
     -)
       open "${OLDPWD}"
     ;;
 
-    # Refresh current dir.
+    # Refresh.
     E)
       open "${PWD}"
     ;;
 
-    # Close the current tab.
     w)
       tab_close
     ;;
 
-    # Go to the next / previous open tab.
     ']')
       tab_cycle 1
     ;;
@@ -1906,25 +1806,21 @@ key() {
       tab_cycle -1
     ;;
 
-    # Go to tab 1-9, creating it if it doesn't exist.
     [1-9])
       tab_goto "$(($1-1))"
     ;;
 
-    # Quit.
     q)
       exit
     ;;
 
-    # Any other key does nothing.
     *) ;;
   esac
 }
 
 on_resize() {
-  # WINCH trap. Resize: redraw, and redraw an open prompt
-  # ('prompt_again'). While 'busy' (confirmation, operation, 'x' view)
-  # only note it ('resized'): that cancels a confirmation.
+  # WINCH trap: redraw, prompt included. While busy (confirmation, operation,
+  # x view) only note it: that cancels a confirmation.
   get_term_size
 
   if ((busy)); then
@@ -1936,7 +1832,6 @@ on_resize() {
 }
 
 main() {
-  # Read-only unless started with '-w'.
   [[ $1 == -w ]] && {
     writable=1
     shift
@@ -1955,24 +1850,20 @@ main() {
     }
   }
 
-  # bash 4+ won't redraw on resize while blocked in 'read',
-  # so read with a short timeout
+  # The resize trap only runs once read returns: read in short steps.
   read_flags=(-t 0.05)
 
-  # Case-insensitive globs (search), no unmatched globs.
+  # Globs ignore case (Tab completion); a glob with no match is empty.
   shopt -s nocaseglob nullglob
 
-  # Restore the terminal on exit.
   trap 'reset_terminal' EXIT
 
   trap on_resize WINCH
 
-  # Start with a single tab in the starting directory.
   tab=0
   tab_dirs=("${PWD}")
   tab_scroll=(0)
 
-  # Details off, sorted by name.
   show_details=0
   sort_by='name'
   sort_reverse=0
@@ -1985,7 +1876,6 @@ main() {
   for ((;;)); {
     read "${read_flags[@]}" -srn 1 && key "${REPLY}"
 
-    # Exit if there is no longer a terminal attached.
     [[ -t 1 ]] || exit 1
   }
 }

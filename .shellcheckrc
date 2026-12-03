@@ -1,8 +1,3 @@
-# shellcheck settings for this repo: 'shellcheck sff' must report nothing.
-# Every check is on, the optional ones included.
+# Every check, the optional ones too: 'shellcheck sff' must report nothing.
+# A check is only ever disabled on one line, with the reason on that line.
 enable=all
-
-# Where a check is disabled, it's on that one line, with the reason in a
-# comment just above it: SC2312 where a hidden exit status is expected (grep
-# finding nothing, diff finding a difference, output that's only shown),
-# SC2053 for a glob that's meant, SC2012 for 'ls' output that's only shown.
