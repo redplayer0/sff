@@ -866,7 +866,7 @@ tabs   1-9  go to tab (new tabs open here)   [ ]  previous / next   w  close
 
 files  v  view in less     e  edit    x  attributes + size    X  toggle exec
        a  new file (a dir if the name ends in /)    r  rename    #  sha256
-       =  compare: = on A, then = on B (diff with d)   = on A again: forget
+       =  compare: = on A, then = on B (diff: d or u)   = on A again: forget
        i  details (size, date...)   o  sort: name/time/size   O  reverse
 
 marks  y  copy  m  move  s  symlink  d  delete (type yes)  (Y M S D: all)
@@ -966,7 +966,7 @@ hash_error() {
 
 compare_files() {
   # Compare regular files $1 (A) and $2 (B) by sha256; for two text files, d
-  # shows the diff in less. A stays chosen.
+  # shows the diff side by side, u unified. A stays chosen.
   local a=$1 b=$2 ha hb key text=
   local a_ui=${1//[^[:print:]]/^[} b_ui=${2//[^[:print:]]/^[}
 
@@ -1004,7 +1004,7 @@ compare_files() {
   else
     printf '\e[1;31mDIFFERENT.\e[m\n'
     if [[ -n ${text} ]]; then
-      printf '\nd: view the diff (in less)   '
+      printf '\nd: diff side by side   u: unified diff   '
     else
       printf '\nNot both text files: no text diff.   '
     fi
@@ -1016,18 +1016,30 @@ compare_files() {
   read -rsn 1 key
   while read -rsn 1 -t 0.01; do :; done
 
-  [[ -n ${text} && ${key} == d ]] && {
+  [[ -n ${text} && ${key} == [du] ]] && {
     clear_screen
     reset_terminal
 
-    # -u: '-' lines only in A, '+' only in B; labels instead of raw names.
     # Ctrl+C quits less (-K); the INT trap keeps sff running.
     trap : INT
-    # shellcheck disable=SC2312 # diff exits 1 when the files differ
-    diff -u --color=always --label "A: ${a_ui}" --label "B: ${b_ui}" \
-      -- "${a}" "${b}" |
-      LESSSECURE=1 LESSHISTFILE=- \
-        less -R -i -M -c -~ -x4 -f -K -L -Ps"diff A B  (q: back)"
+    if [[ ${key} == d ]]; then
+      # Side by side, as wide as the window: '|' the line differs, '<' only
+      # in A, '>' only in B; lines over half the width are cut (u shows them
+      # whole). diff can't color it, so less searches for the marker (column
+      # w/2, given -t and an even w): changes highlighted, n / N jump.
+      local w=$((COLUMNS / 2 * 2))
+      # shellcheck disable=SC2312 # diff exits 1 when the files differ
+      diff -y -t -W "${w}" -- "${a}" "${b}" |
+        LESSSECURE=1 LESSHISTFILE=- less -i -c -~ -K -L -S -j4 \
+          -Ps"A left, B right   n N\: next / previous change   q\: back" \
+          "+/^.{$((w / 2 - 1))}[|<>]"
+    else
+      # -u: '-' lines only in A, '+' only in B; labels instead of raw names.
+      # shellcheck disable=SC2312 # diff exits 1 when the files differ
+      diff -u --color=always --label "A: ${a_ui}" --label "B: ${b_ui}" \
+        -- "${a}" "${b}" |
+        LESSSECURE=1 LESSHISTFILE=- less -R -i -M -c -~ -x4 -f -K -L
+    fi
     trap - INT
 
     setup_terminal
