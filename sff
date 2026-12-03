@@ -28,6 +28,20 @@ unset CDPATH GREP_OPTIONS
 # plain array a path used as index would be evaluated as arithmetic.
 declare -A hashes=()
 
+# Marks: 'marked_files' holds full paths in order (gap-free), 'marked' the
+# same paths as keys, to look one up. Rows don't matter: a search shows
+# the same files at other rows. Always change both ('set_marks').
+marked_files=()
+declare -A marked=()
+
+set_marks() {
+  # Set the marks to paths '$@', in that order (none: clear them).
+  local p
+  marked_files=("$@")
+  marked=()
+  for p in "$@"; do marked[$p]=1; done
+}
+
 setup_terminal() {
   # Alt screen, no line wrap, hide cursor, clear, set scroll region.
   printf '\e[?1049h\e[?7l\e[?25l\e[2J\e[1;%sr' "$max_items"
@@ -196,15 +210,14 @@ read_dir() {
   ((find_previous == 1)) &&
     find_name "${OLDPWD##*/}" previous_index
 
-  # Keep marks on the same files when the order changes (e.g. sorting).
+  # Back in the dir of the marks: put them in list order (e.g. after
+  # sorting) and drop files that are gone.
   [[ ${marked_files[*]} && ${PWD:-/} == "${mark_dir:-/}" ]] && {
-    local -A marked
-    for i in "${marked_files[@]}"; do marked[$i]=1; done
-
-    marked_files=()
-    for i in "${!list[@]}"; do
-      [[ ${marked[$PWD/${list[i]}]} ]] && marked_files[i]=$PWD/${list[i]}
+    local kept=()
+    for i in "${list[@]}"; do
+      [[ ${marked[$PWD/$i]} ]] && kept+=("$PWD/$i")
     done
+    set_marks "${kept[@]}"
   }
 }
 
@@ -282,7 +295,7 @@ print_line() {
     format+="\\e[1;36;7m"
 
   # Marked.
-  [[ ${marked_files[$1]} == "$PWD/${list[$1]:-/}" ]] && {
+  [[ ${marked[$PWD/${list[$1]}]} ]] && {
     format+="\\e[31m "
     suffix+='*'
   }
@@ -365,13 +378,21 @@ redraw() {
   status_line
 }
 
+redraw_move() {
+  # Redraw after the cursor jumped in the same list (J K g G): the rows are
+  # painted over in place. No clear first, which would flicker; each row
+  # clears its own end, and rows past the end were blank already.
+  draw_dir
+  status_line
+}
+
 mark() {
   # Mark item '$1' ('all': every item) for operation key '$2'. Another dir
   # or another operation starts a new selection ('reset': redraw all).
   local reset
   [[ $PWD != "$mark_dir" && ${marked_files[*]} ]] && reset=1
   [[ $PWD != "$mark_dir" ]] &&
-    marked_files=()
+    set_marks
 
   # One operation per selection: files marked to copy can't end up
   # deleted. '--one-file-system' is a last guard only (it doesn't stop at
@@ -385,29 +406,46 @@ mark() {
     s|S) program="ln -s" ;;
   esac
   [[ $program != "${file_program[*]}" && ${marked_files[*]} ]] && {
-    marked_files=()
+    set_marks
     reset=1
   }
 
-  # Don't allow the user to mark the empty directory list item.
+  # Don't allow the user to mark the empty directory list item, or a row
+  # past the end (a search with no results).
   [[ ${list[0]} == empty && -z ${list[1]} && ! -e empty ]] &&
+    return
+  [[ $1 == all || ${list[$1]} ]] ||
     return
 
   if [[ $1 == all ]]; then
-    if ((${#marked_files[@]} != ${#list[@]})); then
-      marked_files=("${list[@]/#/$PWD/}")
-      mark_dir=$PWD
+    # All shown items marked already: clear the marks, else mark them all.
+    local all_paths=("${list[@]/#/$PWD/}") p all_marked=1
+    for p in "${all_paths[@]}"; do
+      [[ ${marked[$p]} ]] || {
+        all_marked=
+        break
+      }
+    done
+
+    if [[ $all_marked ]]; then
+      set_marks
     else
-      marked_files=()
+      set_marks "${all_paths[@]}"
+      mark_dir=$PWD
     fi
 
     redraw
   else
-    if [[ ${marked_files[$1]} == "$PWD/${list[$1]}" ]]; then
-      unset 'marked_files[scroll]'
+    local path=$PWD/${list[$1]} p kept=()
+    if [[ ${marked[$path]} ]]; then
+      for p in "${marked_files[@]}"; do
+        [[ $p == "$path" ]] || kept+=("$p")
+      done
+      set_marks "${kept[@]}"
 
     else
-      marked_files[$1]="$PWD/${list[$1]}"
+      marked_files+=("$path")
+      marked[$path]=1
       mark_dir=$PWD
     fi
 
@@ -511,8 +549,7 @@ confirm() {
 }
 
 run_marked() {
-  # Run the operation on each mark (full paths, copied gap-free: the marks
-  # array is indexed by row) with a counter. Ctrl+C stops the current item
+  # Run the operation on each mark (full paths) with a counter. Ctrl+C stops the current item
   # and skips the rest. Failures and stops are listed until a key is
   # pressed (nothing is logged to disk).
   local paths=("${marked_files[@]}")
@@ -686,8 +723,8 @@ tab_cycle() {
 }
 
 cmd_line() {
-  # Prompt on the last line. '$2': edit (keep cmd_reply), dirs, search, or
-  # a 'yes' key; '$3': a 'no' key.
+  # Prompt on the last line. '$2': edit (keep cmd_reply), dirs or search;
+  # '$3': a 'no' key.
   [[ $2 != 'edit' ]] &&
     cmd_reply=
 
@@ -772,12 +809,6 @@ cmd_line() {
         break
       ;;
 
-      # The 'yes' key.
-      ${2:-null})
-        cmd_reply=$read_reply
-        break
-      ;;
-
       # Anything else is typed.
       *)
         cmd_reply+=$read_reply
@@ -855,6 +886,7 @@ show_help() {
   # Piped, not a heredoc: bash 4.4 writes heredocs to a temp file.
   local help='
 move   j k  down / up (or arrows)  h  parent dir   l Enter  open dir/view
+       J K  10 down / 10 up
        g G  top / bottom           -  previous dir    ~  home
        :    type a dir to go to    E  refresh
        /    search                 .  hidden files
@@ -1210,11 +1242,27 @@ key() {
       status_line
     ;;
 
+    # Move down 10 items, stopping at the last (J).
+    J)
+      ((scroll < list_total)) && {
+        ((scroll = scroll + 10 > list_total ? list_total : scroll + 10))
+        redraw_move
+      }
+    ;;
+
+    # Move up 10 items, stopping at the first (K).
+    K)
+      ((scroll > 0)) && {
+        ((scroll = scroll > 10 ? scroll - 10 : 0))
+        redraw_move
+      }
+    ;;
+
     # Go to top.
     g)
       ((scroll != 0)) && {
         scroll=0
-        redraw
+        redraw_move
       }
     ;;
 
@@ -1222,14 +1270,17 @@ key() {
     G)
       ((scroll != list_total)) && {
         ((scroll=list_total))
-        redraw
+        redraw_move
       }
     ;;
 
     # Show / hide hidden files.
     .)
-      shopt_flags=(u s)
-      shopt -"${shopt_flags[((a=${a:=0}>0?0:++a))]}" dotglob
+      if shopt -q dotglob; then
+        shopt -u dotglob
+      else
+        shopt -s dotglob
+      fi
       redraw full
     ;;
 
@@ -1465,7 +1516,7 @@ key() {
       busy= resized=
       stty -echo
 
-      marked_files=()
+      set_marks
       setup_terminal
       redraw full
     ;;
@@ -1473,7 +1524,7 @@ key() {
     # Clear the marks.
     c)
       [[ ${marked_files[*]} || $compare_a ]] && {
-        marked_files=()
+        set_marks
         compare_a=
         redraw
       }
@@ -1830,9 +1881,7 @@ main() {
 
   # bash 4+ won't redraw on resize while blocked in 'read',
   # so read with a short timeout
-  ((BASH_VERSINFO[0] > 3)) &&
-    read_flags=(-t 0.05)
-
+  read_flags=(-t 0.05)
 
   # Case-insensitive globs (search), no unmatched globs.
   shopt -s nocaseglob nullglob
