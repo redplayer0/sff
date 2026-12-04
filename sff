@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # sff - simple fast file browser for servers. Read-only unless started with -w.
+# -c: cached listing, for slow network filesystems (see read_dir_cached).
 
 # Needs bash 4+ (associative arrays, '${var,,}').
 ((BASH_VERSINFO[0] >= 4)) || {
@@ -92,6 +93,7 @@ status_line() {
 
   local mode_ui
   ((writable)) && mode_ui=" [WRITE]"
+  ((cached)) && mode_ui+=" [cached]"
 
   local sort_ui=${sort_by}
   ((sort_reverse)) && sort_ui+=" reversed"
@@ -139,6 +141,11 @@ status_line() {
 read_dir() {
   # List with ls (dirs first, $sort_by order) via $(...): big reads, no temp
   # files. -q prints control chars (newlines) as '?': one name per line.
+  ((cached)) && {
+    read_dir_cached
+    return
+  }
+
   local flags=(-qN --group-directories-first)
   local names
   local i
@@ -217,6 +224,166 @@ read_dir() {
   }
 }
 
+read_dir_cached() {
+  # sff -c: read the dir once (read_entries), then order it (sort_list).
+  # o O i . re-sort from memory instead of listing again: on GlusterFS or
+  # NFS one read of a big dir can take seconds. E re-reads.
+  # PWD is emptied at / so paths don't start with '//'.
+  [[ ${PWD} == / ]] && PWD=
+
+  read_entries
+  sort_list
+
+  # Going up: find the dir we came from, for the cursor.
+  previous_index=0
+  ((find_previous == 1)) &&
+    find_name "${OLDPWD##*/}" previous_index
+}
+
+read_entries() {
+  # One find over the dir, kept in entries_raw: sorting (o O), details (i)
+  # and hidden files (.) then work from it without reading the disk again.
+  # On GlusterFS or NFS one read of a big dir can take seconds.
+  #
+  # One line per entry, tab-separated: type (l for a link), type followed
+  # (N: broken link, L: loop), mode, time, size, uid, gid, date, name,
+  # link target. Ids, not names: GNU find looks the name up again for
+  # every file (2 s for 2000 files on a systemd host); make_details names
+  # them. sed escapes \, newline and tab in every field (find ends
+  # each with NUL), so a line is one entry and a tab always splits fields.
+  # shellcheck disable=SC2312 # a failed find lists nothing: sort_list says why
+  entries_raw=$(find . -mindepth 1 -maxdepth 1 -printf \
+    '%y\0%Y\0%M\0%T@\0%s\0%U\0%G\0%TY-%Tm-%Td %TH:%TM\0%f\0%l\0' 2>/dev/null |
+    sed -z 's/\\/\\\\/g; s/\n/\\n/g; s/\t/\\t/g' |
+    paste -z -d '\t' - - - - - - - - - - | tr '\0' '\n')
+}
+
+sort_list() {
+  # Order entries_raw as ls would (dirs first, then $sort_by, ties by name)
+  # without reading the disk. Fills list (names), types (for print_line),
+  # names_raw (control chars as '?', one name per line, for grep) and
+  # details.
+  local rev='' nrev=r keys=('-k1,1n') sorted hidden=0 i
+
+  # Fields of sorted: 1 dirs first (0) or not, 2 type for print_line, 3
+  # time, 4 size, 5 name, then mode, uid, gid, date, link target.
+  ((sort_reverse)) && rev=r nrev=
+  case ${sort_by} in
+    # find's time has 10 decimals: in a locale where '.' isn't the decimal
+    # point, sort -n still orders it right, or by seconds only.
+    time) keys+=("-k3,3n${nrev}") ;;
+    size) keys+=("-k4,4n${nrev}") ;;
+    # name: only the name key below.
+    *) ;;
+  esac
+  keys+=("-k5,5${rev}")
+
+  shopt -q dotglob || hidden=1
+
+  # Type for print_line: type, type followed, x if an executable file (by
+  # mode, as ls colors it): no stat per row while drawing.
+  # shellcheck disable=SC2312 # awk, sort don't fail on this input
+  sorted=$(printf '%s\n' "${entries_raw}" |
+    awk -F '\t' -v OFS='\t' -v hidden="${hidden}" '
+      $1 == "" || (hidden && $9 ~ /^\./) { next }
+      {
+        x = ($1 == "f" && $3 ~ /x/) ? "x" : ""
+        print ($2 == "d" ? 0 : 1), $1 $2 x, $4, $5, $9, $3, $6, $7, $8, $10
+      }' |
+    sort -t $'\t' "${keys[@]}")
+
+  # Type and name split in one go (a tab in a name is escaped).
+  # shellcheck disable=SC2312 # cut doesn't fail on this input
+  split_lines list "$(printf '%s\n' "${sorted}" | cut -f2,5)"
+  types=("${list[@]%%$'\t'*}")
+  list=("${list[@]#*$'\t'}")
+
+  # Undo read_entries' escapes (rare: names with \, newline or tab).
+  [[ ${list[*]} == *\\* ]] &&
+    for i in "${!list[@]}"; do
+      [[ ${list[i]} == *\\* ]] && printf -v "list[i]" '%b' "${list[i]}"
+    done
+
+  local escaped=("${list[@]//[[:cntrl:]]/?}")
+  printf -v names_raw '%s\n' "${escaped[@]}"
+  names_raw=${names_raw%$'\n'}
+  search=
+
+  details=()
+  # shellcheck disable=SC2312 # awk doesn't fail on this input
+  ((show_details)) &&
+    split_lines details "$(make_details "${sorted}")"
+
+  # Placeholder for an empty dir; unreadable: no permission to list it.
+  unreadable=
+  [[ -z ${list[0]} ]] && {
+    list=(empty)
+    types=()
+    [[ -r . && -x . ]] || unreadable=1
+  }
+
+  ((list_total=${#list[@]}-1))
+
+  # Back in the marks' dir: list order again (e.g. after sorting), and
+  # files that are gone dropped.
+  [[ -n ${marked_files[*]} && ${PWD:-/} == "${mark_dir:-/}" ]] && {
+    local kept=()
+    for i in "${list[@]}"; do
+      [[ -n ${marked[${PWD}/${i}]} ]] && kept+=("${PWD}/${i}")
+    done
+    set_marks "${kept[@]}"
+  }
+}
+
+make_details() {
+  # One details line per sort_list line in $1 (mode, user, group, size as
+  # ls -h, date, name, link target), in columns.
+  local uids gids
+  # shellcheck disable=SC2312 # cut, sort don't fail on this input
+  split_lines uids "$(printf '%s\n' "$1" | cut -f7 | sort -u)"
+  # shellcheck disable=SC2312 # cut, sort don't fail on this input
+  split_lines gids "$(printf '%s\n' "$1" | cut -f8 | sort -u)"
+
+  # One getent per database for every id; an id without a name stays a
+  # number.
+  # shellcheck disable=SC2312 # a failed getent leaves the numbers
+  printf '%s\n' "$1" |
+    awk -F '\t' \
+      -v users="$(getent passwd "${uids[@]}" 2>/dev/null | cut -d: -f1,3)" \
+      -v groups="$(getent group "${gids[@]}" 2>/dev/null | cut -d: -f1,3)" '
+      function names(list, map,   n, i, a, kv) {
+        n = split(list, a, "\n")
+        for (i = 1; i <= n; i++)
+          if (split(a[i], kv, ":") == 2) map[kv[2]] = kv[1]
+      }
+      function human(s,   u, i) {
+        if (s < 1024) return s
+        u = "KMGTPE"
+        for (i = 0; s >= 1024 && i < 6; i++) s /= 1024
+        # Rounded up, as ls -h: one decimal below 10.
+        if (s < 10) return sprintf("%.1f%s", int(s * 10 + 0.999999) / 10,
+                                   substr(u, i, 1))
+        return sprintf("%d%s", int(s + 0.999999), substr(u, i, 1))
+      }
+      BEGIN { names(users, uname); names(groups, gname) }
+      {
+        n++; mode[n] = $6; date[n] = $9; name[n] = $5; link[n] = $10
+        user[n] = ($7 in uname) ? uname[$7] : $7
+        group[n] = ($8 in gname) ? gname[$8] : $8
+        size[n] = human($4)
+        if (length(user[n]) > uw) uw = length(user[n])
+        if (length(group[n]) > gw) gw = length(group[n])
+        if (length(size[n]) > sw) sw = length(size[n])
+      }
+      END {
+        # Widths built into the format: not every awk takes %*s.
+        f = "%s %-" uw "s %-" gw "s %" sw "s %s %s%s\n"
+        for (i = 1; i <= n; i++)
+          printf f, mode[i], user[i], group[i], size[i], date[i], name[i],
+            (link[i] == "" ? "" : " -> " link[i])
+      }'
+}
+
 find_name() {
   # Set var $2 to the row of name $1 (0 if missing); control chars are '?'
   # as in ls -q.
@@ -234,10 +401,15 @@ split_lines() {
 }
 
 reload() {
-  # Re-read the dir, keeping the cursor on the same file.
+  # Re-read the dir (with -c: re-sort it from memory), keeping the cursor
+  # on the same file.
   local cur=${list[scroll]}
 
-  read_dir
+  if ((cached)); then
+    sort_list
+  else
+    read_dir
+  fi
   find_name "${cur}" scroll
   redraw
 }
@@ -250,6 +422,21 @@ print_line() {
 
   if [[ -z ${list[$1]} ]]; then
     return
+
+  # -c: type from sort_list (type, type followed, x if executable), no
+  # stat per row.
+  elif ((cached)); then
+    case ${types[$1]} in
+      ?d*) format+="\\e[1;32m" suffix+=/ ;;
+      ?[bc]*) format+="\\e[40;33;01m" ;;
+      # Broken symlink (or a loop).
+      l[NL?]*) format+="\\e[01;31;7m" ;;
+      l*) format+="\\e[01;36m" ;;
+      f?x) format+="\\e[01;32m" ;;
+      ?p*) format+="\\e[40;33m" ;;
+      ?s*) format+="\\e[01;35m" ;;
+      *) format+="\\e[37m" ;;
+    esac
 
   elif [[ -d ${list[$1]} ]]; then
     format+="\\e[1;32m"
@@ -292,7 +479,7 @@ print_line() {
   [[ -n ${compare_a} && ${compare_a} == "${PWD}/${list[$1]}" ]] &&
     suffix+=' [A]'
 
-  # The ls -lsh line with details on, else the name; non-printable chars
+  # The details line with details on, else the name; non-printable chars
   # replaced.
   file_name=${details[$1]:-${file_name}}
   [[ $1 == 0 && -n ${unreadable} ]] &&
@@ -799,6 +986,7 @@ cmd_line() {
       local hits i
       list=()
       details=()
+      types=()
       # shellcheck disable=SC2312 # no match: grep fails, hits stays empty
       split_lines hits "$(printf '%s\n' "${names_raw}" |
         grep -inF -- "${cmd_reply}")"
@@ -807,6 +995,7 @@ cmd_line() {
         i=$((${i%%:*}-1))
         list+=("${cur_list[i]}")
         details+=("${cur_details[i]}")
+        types+=("${cur_types[i]}")
       done
       ((list_total=${#list[@]}-1))
 
@@ -874,6 +1063,10 @@ marks  y  copy  m  move  s  symlink  d  delete (type yes)  (Y M S D: all)
 
 other  !  shell    ?  this help    q  quit         Ctrl+C  quit
        C  copy the full path to your clipboard (works over SSH)
+
+Started with -c (cached): each dir is read once; sorting, details and
+hidden files then work from memory (for slow network filesystems).
+E re-reads the dir.
 
 Read-only unless sff is started with -w. In -w mode every change shows
 what will happen and asks you to type yes.'
@@ -1254,7 +1447,11 @@ key() {
       else
         shopt -s dotglob
       fi
-      redraw full
+      if ((cached)); then
+        reload
+      else
+        redraw full
+      fi
     ;;
 
     /)
@@ -1263,6 +1460,7 @@ key() {
       ((search == 1)) || {
         cur_list=("${list[@]}")
         cur_details=("${details[@]}")
+        cur_types=("${types[@]}")
       }
 
       cmd_line "/" "search"
@@ -1275,6 +1473,7 @@ key() {
       if [[ -z ${list[*]} ]]; then
         list=("${cur_list[@]}")
         details=("${cur_details[@]}")
+        types=("${cur_types[@]}")
         ((list_total=${#list[@]}-1))
         redraw
         search=
@@ -1844,14 +2043,21 @@ on_resize() {
 }
 
 main() {
-  [[ $1 == -w ]] && {
-    writable=1
+  # -w and -c, in either order, each at most once.
+  while [[ $1 == -[wc] ]]; do
+    case $1 in
+      -w) ((writable)) && break; writable=1 ;;
+      -c) ((cached)) && break; cached=1 ;;
+      *) ;;
+    esac
     shift
-  }
+  done
 
-  # Only '[-w] [dir]': a typo must never open another dir.
+  # Only '[-w] [-c] [dir]': a typo must never open another dir.
   [[ $1 == -* || $# -gt 1 ]] && {
-    printf 'usage: sff [-w] [dir]   (-w: allow changes)\n' >&2
+    printf '%s\n' 'usage: sff [-w] [-c] [dir]' \
+      '  -w  allow changes' \
+      '  -c  cached listing: read each dir once (slow network filesystems)' >&2
     exit 1
   }
 
